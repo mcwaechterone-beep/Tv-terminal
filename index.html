@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Video TV player</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+#stage, #stage > * { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+video { object-fit: contain; }
+#message { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; font: 600 44px system-ui, sans-serif; text-align: center; padding: 60px; pointer-events: none; }
+#message:empty { display: none; }
+#shield { position: fixed; inset: 0; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="message"></div>
+<div id="shield"></div>
+<script>
+// The player page of the s&box Video TV addon. The TV can't run script in here, it only changes the part of the
+// url after the #, which doesn't reload the page:
+//   v     YouTube video id        src   or a direct https link to an .mp4 / .webm
+//   t     position in seconds     play  1 or 0
+//   vol   0 to 100                r     goes up when the video (re)starts
+'use strict';
+const stage = document.getElementById( 'stage' );
+const message = document.getElementById( 'message' );
+let state = null, loadedKey = null, player = null, setAt = 0, muted = false;
+
+function read() {
+	const p = new URLSearchParams( location.hash.slice( 1 ) );
+	const number = ( name, max ) => Math.min( Math.max( parseFloat( p.get( name ) ) || 0, 0 ), max );
+	const v = p.get( 'v' ) || '', src = p.get( 'src' ) || '';
+	return {
+		v: /^[\w-]{11}$/.test( v ) ? v : '',
+		src: /^https:\/\/[^\s]+$/i.test( src ) ? src : '',
+		t: number( 't', 1e6 ), vol: number( 'vol', 100 ), play: p.get( 'play' ) !== '0', r: p.get( 'r' ) || ''
+	};
+}
+
+// Where the video should be by now
+const target = () => state.t + ( state.play ? ( performance.now() - setAt ) / 1000 : 0 );
+const say = text => message.textContent = text;
+
+function youtube( id ) {
+	const box = document.createElement( 'div' );
+	stage.append( box );
+	let yt = null, ready = false;
+	const create = () => {
+		if ( !box.isConnected ) return;
+		yt = new YT.Player( box, {
+			width: '100%', height: '100%', videoId: id,
+			playerVars: { autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0, playsinline: 1, start: Math.floor( target() ) },
+			events: {
+				onReady: () => { ready = true; say( '' ); sync( true ); },
+				onStateChange: e => { if ( e.data === 0 ) say( 'Video ended' ); else if ( e.data === 1 ) say( '' ); },
+				onError: e => say( e.data === 101 || e.data === 150 ? 'The owner of this video doesn\'t allow it to be played here' : 'This video can\'t be played (' + e.data + ')' )
+			}
+		} );
+	};
+	if ( window.YT && YT.Player ) create();
+	else {
+		window.onYouTubeIframeAPIReady = create;
+		const script = document.createElement( 'script' );
+		script.src = 'https://www.youtube.com/iframe_api';
+		script.onerror = () => say( 'YouTube can\'t be reached' );
+		document.head.append( script );
+	}
+	return {
+		ready: () => ready,
+		time: () => yt.getCurrentTime(), duration: () => yt.getDuration(),
+		playing: () => yt.getPlayerState() === 1 || yt.getPlayerState() === 3,
+		play: () => yt.playVideo(), pause: () => yt.pauseVideo(), seek: s => yt.seekTo( s, true ),
+		volume: x => yt.setVolume( x ), mute: m => m ? yt.mute() : yt.unMute()
+	};
+}
+
+function file( src ) {
+	const el = document.createElement( 'video' );
+	el.src = src;
+	el.preload = 'auto';
+	el.onloadedmetadata = () => { say( '' ); sync( true ); };
+	el.onended = () => say( 'Video ended' );
+	el.onerror = () => say( 'This video can\'t be played' );
+	stage.append( el );
+	return {
+		ready: () => el.readyState > 0,
+		time: () => el.currentTime, duration: () => el.duration || 0,
+		playing: () => !el.paused, play: () => el.play().catch( () => {} ), pause: () => el.pause(),
+		seek: s => el.currentTime = s, volume: x => el.volume = x / 100, mute: m => el.muted = m
+	};
+}
+
+function sync( seek ) {
+	if ( !player || !player.ready() ) return;
+	const at = target(), length = player.duration();
+	player.volume( state.vol );
+	if ( length > 0 && at > length + 1 ) { player.pause(); say( 'Video ended' ); return; }
+	if ( seek && Math.abs( player.time() - at ) > 1.5 ) player.seek( at );
+	if ( state.play ) player.play(); else player.pause();
+}
+
+function apply() {
+	const last = state;
+	state = read();
+	setAt = performance.now();
+	const key = state.v + '|' + state.src + '|' + state.r;
+	if ( key !== loadedKey ) {
+		loadedKey = key;
+		stage.replaceChildren();
+		muted = false;
+		say( state.v || state.src ? 'Loading...' : '' );
+		player = state.v ? youtube( state.v ) : state.src ? file( state.src ) : null;
+		return;
+	}
+	sync( !last || last.play !== state.play || last.t !== state.t );
+}
+
+// Browsers only play sound once the page has been clicked. The TV clicks it (the shield keeps that click away from
+// YouTube, where it would pause). Until then the video runs silently.
+const activated = () => !navigator.userActivation || navigator.userActivation.hasBeenActive;
+
+setInterval( () => {
+	if ( !player || !player.ready() || !state.play || message.textContent === 'Video ended' ) return;
+	if ( !player.playing() ) {
+		if ( !activated() ) { muted = true; player.mute( true ); }
+		player.play();
+	}
+	else if ( muted && activated() ) { muted = false; player.mute( false ); }
+	else if ( Math.abs( player.time() - target() ) > 4 && ( !player.duration() || target() < player.duration() ) ) player.seek( target() );
+}, 1000 );
+addEventListener( 'hashchange', apply );
+apply();
+</script>
+</body>
+</html>
