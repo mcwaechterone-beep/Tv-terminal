@@ -23,10 +23,13 @@ video { object-fit: contain; }
 //   v     YouTube video id        src   or a direct https link to an .mp4 / .webm
 //   t     position in seconds     play  1 or 0
 //   vol   0 to 100                r     goes up when the video (re)starts
+//   s     goes up when someone jumps to another place
+//   i     1 when the TV wants to know the video's length and ads. The answer is added to the url, in tenths of a
+//         second: d=length and ads=start,end,start,end...
 'use strict';
 const stage = document.getElementById( 'stage' );
 const message = document.getElementById( 'message' );
-let state = null, loadedKey = null, player = null, setAt = 0, muted = false;
+let state = null, loadedKey = null, player = null, setAt = 0, muted = false, blocked = false;
 
 function read() {
 	const p = new URLSearchParams( location.hash.slice( 1 ) );
@@ -35,7 +38,7 @@ function read() {
 	return {
 		v: /^[\w-]{11}$/.test( v ) ? v : '',
 		src: /^https:\/\/[^\s]+$/i.test( src ) ? src : '',
-		t: number( 't', 1e6 ), vol: number( 'vol', 100 ), play: p.get( 'play' ) !== '0', r: p.get( 'r' ) || ''
+		t: number( 't', 1e6 ), vol: number( 'vol', 100 ), play: p.get( 'play' ) !== '0', r: p.get( 'r' ) || '', s: p.get( 's' ) || '', i: p.get( 'i' ) === '1'
 	};
 }
 
@@ -49,11 +52,14 @@ function youtube( id ) {
 	let yt = null, ready = false;
 	const create = () => {
 		if ( !box.isConnected ) return;
+		// Starting with sound gets blocked before the first click, and YouTube doesn't always recover from that
+		muted = !activated();
 		yt = new YT.Player( box, {
 			width: '100%', height: '100%', videoId: id,
-			playerVars: { autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0, playsinline: 1, start: Math.floor( target() ) },
+			playerVars: { autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0, playsinline: 1, mute: muted ? 1 : 0, start: Math.floor( target() ) },
 			events: {
 				onReady: () => { ready = true; say( '' ); sync( true ); },
+				onAutoplayBlocked: () => { blocked = true; },
 				onStateChange: e => { if ( e.data === 0 ) say( 'Video ended' ); else if ( e.data === 1 ) say( '' ); },
 				onError: e => say( e.data === 101 || e.data === 150 ? 'The owner of this video doesn\'t allow it to be played here' : 'This video can\'t be played (' + e.data + ')' )
 			}
@@ -69,7 +75,8 @@ function youtube( id ) {
 	}
 	return {
 		ready: () => ready,
-		time: () => yt.getCurrentTime(), duration: () => yt.getDuration(),
+		time: () => yt.getCurrentTime(), duration: () => yt.getDuration() || 0,
+		live: () => !!( yt.getVideoData && ( yt.getVideoData() || {} ).isLive ),
 		playing: () => yt.getPlayerState() === 1 || yt.getPlayerState() === 3,
 		play: () => yt.playVideo(), pause: () => yt.pauseVideo(), seek: s => yt.seekTo( s, true ),
 		volume: x => yt.setVolume( x ), mute: m => m ? yt.mute() : yt.unMute()
@@ -81,40 +88,69 @@ function file( src ) {
 	el.src = src;
 	el.preload = 'auto';
 	el.onloadedmetadata = () => { say( '' ); sync( true ); };
+	el.onplaying = () => say( '' );
 	el.onended = () => say( 'Video ended' );
 	el.onerror = () => say( 'This video can\'t be played' );
 	stage.append( el );
 	return {
 		ready: () => el.readyState > 0,
-		time: () => el.currentTime, duration: () => el.duration || 0,
+		time: () => el.currentTime, duration: () => Number.isFinite( el.duration ) ? el.duration : 0, live: () => false,
 		playing: () => !el.paused, play: () => el.play().catch( () => {} ), pause: () => el.pause(),
 		seek: s => el.currentTime = s, volume: x => el.volume = x / 100, mute: m => el.muted = m
 	};
+}
+
+// The ads inside a video, as marked by the users of SponsorBlock (https://sponsor.ajay.app, CC BY-NC-SA 4.0). It is
+// only sent the start of the id's hash, so it doesn't learn which video this is.
+let ads = null;
+async function findAds( id ) {
+	try {
+		const hash = new Uint8Array( await crypto.subtle.digest( 'SHA-256', new TextEncoder().encode( id ) ) );
+		const prefix = [ hash[0], hash[1] ].map( x => x.toString( 16 ).padStart( 2, '0' ) ).join( '' );
+		const reply = await fetch( 'https://sponsor.ajay.app/api/skipSegments/' + prefix + '?categories=["sponsor","selfpromo"]', { signal: AbortSignal.timeout( 5000 ) } );
+		const video = ( await reply.json() ).find( x => x.videoID === id );
+		return ( video ? video.segments : [] ).filter( x => x.actionType === 'skip' && x.segment[1] - x.segment[0] >= 1 )
+			.slice( 0, 50 ).flatMap( x => x.segment.map( t => Math.round( t * 10 ) ) );
+	}
+	catch { return []; }
+}
+
+// Tell the TV. replaceState doesn't fire hashchange.
+function report() {
+	if ( !state.i || !ads || player.live() || !player.duration() || location.hash.includes( '&d=' ) ) return;
+	history.replaceState( null, '', location.hash + '&d=' + Math.round( player.duration() * 10 ) + '&ads=' + ads.join( ',' ) );
 }
 
 function sync( seek ) {
 	if ( !player || !player.ready() ) return;
 	const at = target(), length = player.duration();
 	player.volume( state.vol );
-	if ( length > 0 && at > length + 1 ) { player.pause(); say( 'Video ended' ); return; }
+	if ( length > 0 && at > length - 0.5 ) { player.pause(); say( 'Video ended' ); return; }
 	if ( seek && Math.abs( player.time() - at ) > 1.5 ) player.seek( at );
 	if ( state.play ) player.play(); else player.pause();
 }
 
 function apply() {
-	const last = state;
+	const last = state, expected = last ? target() : 0;
 	state = read();
-	setAt = performance.now();
+	// The volume changes all the time while someone walks around. That mustn't touch the video's position.
+	const same = last && last.play === state.play && last.s === state.s && Math.abs( state.t - expected ) < 2;
+	if ( same ) state.t = last.t;
+	else setAt = performance.now();
 	const key = state.v + '|' + state.src + '|' + state.r;
 	if ( key !== loadedKey ) {
 		loadedKey = key;
 		stage.replaceChildren();
-		muted = false;
+		muted = blocked = false;
+		ads = null;
+		if ( state.v && state.i ) findAds( state.v ).then( x => { if ( key === loadedKey ) ads = x; } );
+		else ads = [];
 		say( state.v || state.src ? 'Loading...' : '' );
 		player = state.v ? youtube( state.v ) : state.src ? file( state.src ) : null;
 		return;
 	}
-	sync( !last || last.play !== state.play || last.t !== state.t );
+	if ( same ) { if ( player && player.ready() ) player.volume( state.vol ); }
+	else sync( true );
 }
 
 // Browsers only play sound once the page has been clicked. The TV clicks it (the shield keeps that click away from
@@ -122,6 +158,13 @@ function apply() {
 const activated = () => !navigator.userActivation || navigator.userActivation.hasBeenActive;
 
 setInterval( () => {
+	if ( player && player.ready() ) report();
+	if ( blocked && activated() && state.v && state.play ) {
+		blocked = false;
+		stage.replaceChildren();
+		player = youtube( state.v );
+		return;
+	}
 	if ( !player || !player.ready() || !state.play || message.textContent === 'Video ended' ) return;
 	if ( !player.playing() ) {
 		if ( !activated() ) { muted = true; player.mute( true ); }
